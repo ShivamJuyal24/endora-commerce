@@ -1624,6 +1624,7 @@ export class OrderService {
         paymentMethodId: paymentMethod.id,
       });
     }
+    assertPaymentSurchargeCurrency(paymentMethod, items);
     // Feature 163 (FR-006) — the lines whose product is no longer available
     // in the basket's channel are reported as placement will refuse them.
     // Issue #1373 — in the request's scope language when it is given, as
@@ -2377,6 +2378,8 @@ export class OrderService {
           deliveryMethodId: deliveryMethod.id,
           paymentMethodId: paymentMethod.id,
         });
+
+        assertPaymentSurchargeCurrency(paymentMethod, items);
 
         // Reserve stock — feature 010 / US7 strategy-driven multi-warehouse
         // allocation (T079). Replaces the foundation 001 single-bucket
@@ -3441,6 +3444,22 @@ export function isQuoteSourcedBasket(
  * differs from them. `orderCurrency` in the existing error details continues to name the
  * selected method's currency; no basket currency is inferred for mixed lines.
  */
+export function assertPaymentSurchargeCurrency(
+  method: { readonly additionalPrice: string | number; readonly currency?: string | null },
+  items: ReadonlyArray<{ readonly currency: string }>,
+): void {
+  if (Number(method.additionalPrice) === 0) return;
+  const lineCurrencies = [...new Set(items.map((item) => item.currency))].sort();
+  if (lineCurrencies.length === 1 && method.currency === lineCurrencies[0]) return;
+  throw new HttpError(
+    409,
+    ERROR_CODES.ORDER_CURRENCY_MISMATCH,
+    'Basket prices and the payment surcharge must use one currency. Choose a compatible payment method.',
+    { code: 'payment_surcharge_currency_mismatch', orderCurrency: lineCurrencies.length === 1 ? lineCurrencies[0] : null,
+      lineCurrencies, paymentCurrency: method.currency ?? null, methodType: 'payment' },
+  );
+}
+
 export function assertQuoteBasketCurrency(orderCurrency: string, items: ReadonlyArray<{ readonly currency: string }>): void {
   const lineCurrencies = [...new Set(items.map((item) => item.currency))].sort();
   if (lineCurrencies.every((currency) => currency === orderCurrency)) return;

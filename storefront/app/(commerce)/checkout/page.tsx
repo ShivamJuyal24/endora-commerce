@@ -14,6 +14,7 @@ import { listCheckoutPayers } from '../../../lib/api/related-payers';
 import {
   CheckoutPayerScope,
   PayerAwarePaymentMethods,
+  PayerAwarePlaceOrderButton,
   PayerSelector,
   PayerTotals,
   type PayerTotalsInput,
@@ -34,9 +35,9 @@ import { CreditLimitWidget } from '../../../components/CreditLimitWidget';
 import { ShippingMethods } from '../../../components/checkout/ShippingMethods';
 import { AddressSection } from '../../../components/checkout/AddressSection';
 import { isPersonalOrganization } from '../../../lib/account/organization-area';
-import { PlaceOrderButton } from '../../../components/checkout/PlaceOrderButton';
 import { QuoteValidityNotice } from '../../../components/checkout/QuoteValidityNotice';
 import { blockTitle, placeOrderBlock } from '../../../lib/checkout/place-order-gate';
+import { filterPaymentMethodsForApplePaySupport } from '../../../lib/apple-pay';
 import {
   payerSelectablePaymentMethods,
   selectablePaymentMethods,
@@ -250,18 +251,37 @@ export default async function CheckoutPage(_props: {
   // longer honour (its validity ended, or it no longer applies). The cart view cannot tell: it
   // has no word of the quote's state. Without a preview there is no verdict, and placement's own
   // refusal reaches the buyer on the failure page in their language.
-  const { belowMinimumLines, quoteCommitmentRefusal, currencyMismatch } = await readCheckoutVerdict({
+  const initialPaymentMethods = (fixedPayerId ? methodsByPayer[fixedPayerId] : undefined) ?? paymentMethods;
+  const deliveryMethodId = preselectedId(deliveryMethods, defaults?.deliveryMethodId ?? null);
+  const preferredPaymentId = fixedPayerId ? null : (defaults?.paymentMethodId ?? null);
+  const rejectedPayments = new Set<string>();
+  const remainingPayments = (methods: typeof paymentMethods) => methods.filter((method) => !rejectedPayments.has(method.id));
+  const previewWith = (paymentMethodId: string | null) => readCheckoutVerdict({
     session,
     ctx,
     cart,
-    deliveryMethodId: preselectedId(deliveryMethods, defaults?.deliveryMethodId ?? null),
-    paymentMethodId: preselectedId(paymentMethods, defaults?.paymentMethodId ?? null),
+    deliveryMethodId,
+    paymentMethodId,
   });
+  let paymentMethodId = preselectedId(initialPaymentMethods, preferredPaymentId);
+  let verdict = await previewWith(paymentMethodId);
+  // A surcharge may have changed since the catalogue read. Remove only the
+  // refused ID and keep the preview's minimum/quote checks for its replacement.
+  while (verdict.currencyMismatch === 'payment' && paymentMethodId !== null) {
+    rejectedPayments.add(paymentMethodId);
+    paymentMethodId = preselectedId(remainingPayments(initialPaymentMethods), preferredPaymentId);
+    verdict = await previewWith(paymentMethodId);
+  }
+  const { belowMinimumLines, quoteCommitmentRefusal } = verdict;
+  const currencyMismatch = verdict.currencyMismatch === 'delivery';
+  const paymentMethodsRemaining = remainingPayments(initialPaymentMethods).length;
+  const paymentMismatchNotice = rejectedPayments.size > 0 && !currencyMismatch && !mixedCurrencies;
   const belowMinimumRows = checkoutBelowMinimumRows(belowMinimumLines, cart.items, locale);
   const placeOrderBlockReason = placeOrderBlock({
     canTransact,
     deliveryMethodCount: mixedCurrencies || currencyMismatch ? 0 : deliveryMethods.length,
-    paymentMethodCount: paymentMethods.length,
+    // Payment is gated in the payer scope, where the current selection lives.
+    paymentMethodCount: 1,
     belowMinimum: !canPlaceOrder({ belowMinimumLines }),
     quoteEnded: quoteCommitmentRefusal !== null,
   });
@@ -303,7 +323,6 @@ export default async function CheckoutPage(_props: {
             ? 'commerce.checkout.currencyPreviewMismatch' : 'commerce.checkout.currencyNoDelivery')}
         </p>
       ) : null}
-
       {/* Issue #1250 — the coupon form sits after the checkout form, not inside it. */}
       <CouponScope action={couponAction}>
         <CheckoutForm action={submitAction} className="b2b-auth__form">
@@ -332,14 +351,19 @@ export default async function CheckoutPage(_props: {
           />
 
           <PayerAwarePaymentMethods
-            methods={paymentMethods}
-            methodsByPayer={methodsByPayer}
+            methods={remainingPayments(paymentMethods)}
+            methodsByPayer={Object.fromEntries(Object.entries(methodsByPayer).map(([id, methods]) => [id, remainingPayments(methods)]))}
             currency={cart.subtotal.currency}
             preferredId={defaults?.paymentMethodId ?? null}
             locale={locale}
+            initialPaymentNotice={paymentMismatchNotice ? (
+              <p role="alert" className="b2b-auth__hint" id="checkout-payment-currency-mismatch">
+                {tr(paymentMethodsRemaining > 0
+                  ? 'commerce.checkout.currencyPaymentChanged' : 'commerce.checkout.currencyPaymentRefresh')}
+              </p>
+            ) : null}
           />
           <PayerTotals action={payerTotalsAction} locale={locale} />
-          </CheckoutPayerScope>
 
           <CouponField applied={cart.discount ?? null} locale={locale} />
           <div className="b2b-auth__field">
@@ -425,8 +449,11 @@ export default async function CheckoutPage(_props: {
             >
               ← {tr('commerce.checkout.backToCart')}
             </LocalizedLink>
-            <PlaceOrderButton
+            <PayerAwarePlaceOrderButton
               blocked={placeOrderBlockReason}
+              initialPaymentAvailable={filterPaymentMethodsForApplePaySupport(remainingPayments(initialPaymentMethods), false).length > 0}
+              paymentBlockTitle={blockTitle('no-payment-method', tr, null)}
+              initialPaymentNoticeId={paymentMismatchNotice ? 'checkout-payment-currency-mismatch' : undefined}
               label={tr('commerce.checkout.placeOrder')}
               pendingLabel={tr('commerce.checkout.placingOrder')}
               title={blockTitle(placeOrderBlockReason, tr, me?.organization?.moderationMessage ?? null)}
@@ -435,10 +462,11 @@ export default async function CheckoutPage(_props: {
                   ? BELOW_MINIMUM_SUMMARY_ID
                   : placeOrderBlockReason === 'quote-ended'
                     ? QUOTE_ENDED_NOTICE_ID
-                    : undefined
+                     : undefined
               }
             />
           </div>
+          </CheckoutPayerScope>
         </CheckoutForm>
       </CouponScope>
     </div>
@@ -468,9 +496,9 @@ async function readCheckoutVerdict(input: {
 }): Promise<{
   belowMinimumLines: CheckoutBelowMinimumLine[];
   quoteCommitmentRefusal: QuoteCommitmentRefusal | null;
-  currencyMismatch: boolean;
+  currencyMismatch: 'payment' | 'delivery' | null;
 }> {
-  let currencyMismatch = false;
+  let currencyMismatch: 'payment' | 'delivery' | null = null;
   if (input.deliveryMethodId !== null && input.paymentMethodId !== null) {
     // `specs/182-related-payers/` FR-117 — a cart bought for a payer on its terms is previewed
     // naming that payer, as placement will be.
@@ -484,14 +512,18 @@ async function readCheckoutVerdict(input: {
       },
       input.ctx,
     ).catch((error: unknown) => {
-      currencyMismatch = error instanceof StorefrontApiError && error.code === 'ORDER_CURRENCY_MISMATCH';
+      if (error instanceof StorefrontApiError && error.code === 'ORDER_CURRENCY_MISMATCH') {
+        const details = error.details as { code?: unknown; methodType?: unknown } | null | undefined;
+        currencyMismatch = details?.code === 'payment_surcharge_currency_mismatch' || details?.methodType === 'payment'
+          ? 'payment' : 'delivery';
+      }
       return null;
     });
     if (preview !== null) {
       return {
         belowMinimumLines: preview.belowMinimumLines ?? [],
         quoteCommitmentRefusal: preview.quoteCommitmentRefusal ?? null,
-        currencyMismatch: false,
+        currencyMismatch: null,
       };
     }
   }

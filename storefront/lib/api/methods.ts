@@ -1,12 +1,11 @@
-import { apiGet, apiGetForViewer, type RequestContext } from './client';
+import { apiGetForViewer, type RequestContext } from './client';
 import { apiGetAuthed } from './mutations';
 import { withModuleAbsence } from './module-absence';
 
 /**
  * Public method-listing bindings used by the checkout step (T157).
- * Delivery methods are read with the buyer's session when available: the
- * backend filters against that customer's active basket. Payment methods keep
- * their existing public read.
+ * Both catalogues carry the buyer's session when available so the backend
+ * filters against that customer's actual active basket currency.
  *
  * ## Both take the request context, and it is required
  *
@@ -44,6 +43,7 @@ export interface PaymentMethodSummary {
   // Feature 034 — adapter framework fields.
   adapter: string;
   additionalPrice: number;
+  currency?: string | null;
   rendererKey: string | null;
 }
 
@@ -105,16 +105,14 @@ async function fetchDeliveryMethods(ctx: RequestContext): Promise<DeliveryMethod
  * still throws, and the checkout error boundary — not this empty state — is what
  * the buyer sees for those.
  */
-export async function listPaymentMethods(ctx: RequestContext): Promise<PaymentMethodSummary[]> {
-  return withModuleAbsence(() => fetchPaymentMethods(ctx), []);
-}
-
-async function fetchPaymentMethods(ctx: RequestContext): Promise<PaymentMethodSummary[]> {
-  const payload = await apiGet<{ data: PaymentMethodSummary[] }>(
-    '/api/v1/payment-methods',
-    ctx,
-  );
-  return payload.data;
+export async function listPaymentMethods(
+  ctx: RequestContext,
+  purpose: 'checkout' | 'preferences' = 'checkout',
+): Promise<PaymentMethodSummary[]> {
+  // Configuring a default uses the channel currency, not the current basket.
+  // Keep the viewer in both reads so the organization restriction still applies.
+  const path = purpose === 'preferences' ? '/api/v1/payment-methods?purpose=preferences' : '/api/v1/payment-methods';
+  return withModuleAbsence(async () => (await apiGetForViewer<{ data: PaymentMethodSummary[] }>(path, ctx)).data, []);
 }
 
 /**

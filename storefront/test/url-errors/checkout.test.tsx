@@ -1,5 +1,9 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
 import { renderToString } from 'react-dom/server';
+import type { CheckoutPayer } from '@endora-commerce/contracts';
 import type { CartSummary } from '../../lib/api/cart';
 import { StorefrontApiError } from '../../lib/api/client';
 import { visibleText } from '../account/i18n/text';
@@ -17,6 +21,13 @@ let locale = 'en-US';
 let failure: Error | null = null;
 let previewFailure: Error | null = null;
 let methodsAvailable = false;
+let deliveryAvailable = true;
+let canTransact = true;
+let checkoutPayers: CheckoutPayer[] = [];
+let payerPaymentCode = 'payer-transfer';
+let alternativePayment = false;
+let paymentCurrency = 'PLN';
+let orderPreviewPaymentIds: string[] = [];
 let retry: { opened: boolean; nextAction: { kind: string } } = { opened: true, nextAction: { kind: 'none' } };
 
 vi.mock('../../lib/session', () => ({
@@ -42,19 +53,30 @@ vi.mock('../../lib/api/organization', () => ({
   listAddresses: async () => [],
   createAddress: async () => ({ id: 'a1' }),
 }));
-// `specs/182-related-payers/` — no related payers: the checkout without a *Paid by* choice.
-vi.mock('../../lib/api/related-payers', () => ({ listCheckoutPayers: async () => [] }));
+vi.mock('../../lib/api/related-payers', () => ({ listCheckoutPayers: async () => checkoutPayers }));
 vi.mock('../../lib/api/methods', () => ({
-  listDeliveryMethods: async () => methodsAvailable ? [{ id: 'delivery-1', code: 'pickup', name: { 'en-US': 'Pickup' }, cost: { amount: 0, currency: 'PLN' }, status: 'active', adapter: 'personal_pickup', rendererKey: null }] : [],
-  listPaymentMethods: async () => methodsAvailable ? [{ id: 'payment-1', code: 'transfer', name: { 'en-US': 'Transfer' }, kind: 'bank_transfer', status: 'active', adapter: 'bank_transfer', additionalPrice: 0, rendererKey: null }] : [],
+  listDeliveryMethods: async () => methodsAvailable && deliveryAvailable ? [{ id: 'delivery-1', code: 'pickup', name: { 'en-US': 'Pickup' }, cost: { amount: 0, currency: 'PLN' }, status: 'active', adapter: 'personal_pickup', rendererKey: null }] : [],
+  listPaymentMethods: async () => methodsAvailable ? [
+    { id: 'payment-1', code: 'transfer', name: { 'en-US': 'Transfer' }, kind: 'bank_transfer', status: 'active', adapter: 'bank_transfer', additionalPrice: 5, currency: 'PLN', rendererKey: null },
+    ...(alternativePayment ? [{ id: 'payment-2', code: 'compatible', name: { 'en-US': 'Compatible payment' }, kind: 'bank_transfer', status: 'active', adapter: 'bank_transfer', additionalPrice: 0, rendererKey: null }] : []),
+  ] : [],
+  listPaymentMethodsForPayer: async (_session: string, _ctx: unknown, id: string) => id === 'compatible-payer' ? [{
+    id: 'payer-payment', code: payerPaymentCode, name: { 'en-US': 'Payer transfer' }, kind: 'bank_transfer', status: 'active', adapter: 'bank_transfer', additionalPrice: 0, currency: null, rendererKey: null,
+  }] : [],
 }));
 vi.mock('../../lib/api/dictionary', () => ({ listCountries: async () => [] }));
 vi.mock('../../lib/api/orders', () => ({
   placeOrder: async () => {
     throw failure ?? new Error('fetch failed');
   },
-  previewOrderTotal: async () => {
+  previewOrderTotal: async (_session: string, input: { paymentMethodId: string }) => {
+    orderPreviewPaymentIds.push(input.paymentMethodId);
     if (previewFailure) throw previewFailure;
+    if (input.paymentMethodId === 'payment-1' && paymentCurrency !== 'PLN') {
+      throw new StorefrontApiError(409, 'ORDER_CURRENCY_MISMATCH', 'incompatible', undefined, {
+        code: 'payment_surcharge_currency_mismatch', methodType: 'payment', paymentCurrency, orderCurrency: 'PLN', lineCurrencies: ['PLN'],
+      });
+    }
     return { subtotal: 30, taxTotal: 0, deliveryTotal: 0, paymentSurcharge: 0, discountTotal: 0, total: 30, currency: 'PLN' };
   },
   getMyOrder: async (_session: string, id: string) => ({
@@ -72,7 +94,7 @@ vi.mock('../../lib/api/payments', () => ({
 }));
 vi.mock('../../lib/api/credit-limit', () => ({ getMyCreditLimit: async () => null }));
 vi.mock('../../lib/api/quick-order', () => ({ getResolvedQuickOrderDefaults: async () => null }));
-vi.mock('../../lib/api/account', () => ({ getMe: async () => null }));
+vi.mock('../../lib/api/account', () => ({ getMe: async () => ({ organization: { canTransact } }) }));
 vi.mock('../../components/CreditLimitWidget', () => ({ CreditLimitWidget: () => null }));
 
 const { default: CheckoutPage } = await import('../../app/(commerce)/checkout/page');
@@ -107,7 +129,88 @@ beforeEach(() => {
   failure = null;
   previewFailure = null;
   methodsAvailable = false;
+  deliveryAvailable = true;
+  canTransact = true;
+  checkoutPayers = [];
+  payerPaymentCode = 'payer-transfer';
+  alternativePayment = false;
+  paymentCurrency = 'PLN';
+  orderPreviewPaymentIds = [];
   retry = { opened: true, nextAction: { kind: 'none' } };
+});
+
+describe('checkout payment recovery when the payer changes', () => {
+  let root: Root;
+  let host: HTMLDivElement;
+
+  beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    methodsAvailable = true;
+    paymentCurrency = 'EUR'; // the last buyer method is rejected by the preview
+    checkoutPayers = ['compatible-payer', 'incompatible-payer'].map((id) => ({
+      payerOrganizationId: id, name: id, taxId: 'PL1234567890', commercialTerms: 'buyer',
+      billingAddresses: [{ id: `billing-${id}`, recipientName: id, street: 'Street 1', city: 'City', postalCode: '00-001', country: 'PL', phone: null }],
+      paymentMethodIds: null, creditAvailable: null,
+    }));
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  });
+
+  async function mount() {
+    host = document.body.appendChild(document.createElement('div'));
+    root = createRoot(host);
+    const page = await CheckoutPage({ searchParams: Promise.resolve({}) });
+    await act(async () => root.render(page));
+    return [...host.querySelectorAll<HTMLButtonElement>('button[type="submit"]')]
+      .find((button) => button.textContent?.trim() === 'Place order')!;
+  }
+
+  async function choose(id: string) {
+    const payer = host.querySelector<HTMLSelectElement>('select[name="payerOrganizationId"]')!;
+    await act(async () => {
+      payer.value = id;
+      payer.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+  }
+
+  it('unblocks for the payer with a free method and blocks again for the buyer or an incompatible payer', async () => {
+    const submit = await mount();
+    const delivery = host.querySelector('input[name="deliveryMethodId"][value="delivery-1"]');
+    expect(delivery).not.toBeNull();
+    expect(submit.dataset.blocked).toBe('no-payment-method');
+    await choose('compatible-payer');
+    expect(new FormData(submit.form!).get('paymentMethodId')).toBe('payer-payment');
+    expect(submit.disabled).toBe(false);
+    expect(host.querySelector('#checkout-payment-currency-mismatch')).toBeNull();
+    await choose('incompatible-payer');
+    expect(submit.dataset.blocked).toBe('no-payment-method');
+    await choose('compatible-payer');
+    expect(submit.disabled).toBe(false);
+    await choose('');
+    expect(submit.dataset.blocked).toBe('no-payment-method');
+    expect(host.querySelector('#checkout-payment-currency-mismatch')).not.toBeNull();
+  });
+
+  it.each(['no-delivery-method', 'moderation'])('keeps %s independent of payer selection', async (block) => {
+    if (block === 'no-delivery-method') deliveryAvailable = false;
+    else canTransact = false;
+    const submit = await mount();
+    await choose('compatible-payer');
+    expect(new FormData(submit.form!).get('paymentMethodId')).toBe('payer-payment');
+    expect(submit.dataset.blocked).toBe(block);
+  });
+
+  it('stays blocked when the payer has only a wallet the browser cannot select', async () => {
+    payerPaymentCode = 'probe_apple_pay';
+    const submit = await mount();
+    await choose('compatible-payer');
+    expect(new FormData(submit.form!).get('paymentMethodId')).toBeNull();
+    expect(submit.dataset.blocked).toBe('no-payment-method');
+  });
 });
 
 describe('checkout currency preview', () => {
@@ -121,6 +224,39 @@ describe('checkout currency preview', () => {
     const recovered = await checkoutText({});
     expect(recovered).not.toContain('The selected delivery method no longer matches your basket’s currency');
     expect(recovered).toContain('Subtotal');
+  });
+
+  it.each([
+    ['en-US', 'The selected payment method no longer matches your basket’s currency.', 'The selected delivery method no longer matches'],
+    ['pl-PL', 'Wybrana metoda płatności nie odpowiada już walucie koszyka.', 'Wybrana metoda dostawy nie odpowiada'],
+  ])('drops a stale surcharge, keeps delivery available, and previews a compatible fallback (%s)', async (language, payment, delivery) => {
+    locale = language;
+    methodsAvailable = true;
+    alternativePayment = true;
+    // The catalogue still says PLN; the order preview reads the newly edited EUR surcharge.
+    paymentCurrency = 'EUR';
+    const html = renderToString(<>{await CheckoutPage({ searchParams: Promise.resolve({}) })}</>);
+    expect(visibleText(html)).toContain(payment);
+    expect(visibleText(html)).not.toContain(delivery);
+    expect(html).toContain('value="delivery-1"');
+    expect(html).not.toContain('value="payment-1"');
+    expect(html).toContain('value="payment-2"');
+    expect(html).not.toMatch(/data-blocked=/);
+    expect(orderPreviewPaymentIds).toEqual(['payment-1', 'payment-2']);
+  });
+
+  it('blocks on payment rather than delivery with no fallback, then recovers on refresh', async () => {
+    methodsAvailable = true;
+    paymentCurrency = 'EUR';
+    const refused = renderToString(<>{await CheckoutPage({ searchParams: Promise.resolve({}) })}</>);
+    expect(refused).toContain('data-blocked="no-payment-method"');
+    expect(refused).toContain('Refresh checkout');
+    expect(refused).toContain('value="delivery-1"');
+    paymentCurrency = 'PLN';
+    const refreshed = renderToString(<>{await CheckoutPage({ searchParams: Promise.resolve({}) })}</>);
+    expect(refreshed).toContain('value="payment-1"');
+    expect(refreshed).not.toMatch(/data-blocked=/);
+    expect(refreshed).not.toContain('Refresh checkout');
   });
 });
 
@@ -151,6 +287,11 @@ describe('each placement code reads in English and Polish on the failure page', 
       'ORDER_CURRENCY_MISMATCH',
       'The basket prices and delivery method must use one currency. Review the basket; if its prices match, choose a delivery method in that currency.',
       'Ceny w koszyku i metoda dostawy muszą być w jednej walucie. Sprawdź koszyk; jeśli ceny są w jednej walucie, wybierz metodę dostawy w tej walucie.',
+    ],
+    [
+      'ORDER_CURRENCY_MISMATCH.payment_surcharge_currency_mismatch',
+      'The selected payment method no longer matches your basket’s currency.',
+      'Wybrana metoda płatności nie odpowiada już walucie koszyka.',
     ],
     [
       'LIMIT_INSUFFICIENT',
@@ -321,6 +462,17 @@ describe('checkout’s placement redirects with a code, never a sentence', () =>
       code: 'cart_approval_not_submitted',
     });
     expect(await submit()).toBe('/checkout/failure?reason=ORDER_CART_APPROVAL_REQUIRED.cart_approval_not_submitted');
+  });
+
+  it('carries only the recognized payment currency refinement, leaving legacy delivery unchanged', async () => {
+    failure = new StorefrontApiError(409, 'ORDER_CURRENCY_MISMATCH', 'not displayable', undefined, {
+      code: 'payment_surcharge_currency_mismatch', methodType: 'payment', paymentCurrency: 'EUR',
+    });
+    expect(await submit()).toBe('/checkout/failure?reason=ORDER_CURRENCY_MISMATCH.payment_surcharge_currency_mismatch');
+    failure = new StorefrontApiError(409, 'ORDER_CURRENCY_MISMATCH', 'not displayable', undefined, {
+      orderCurrency: 'EUR', lineCurrencies: ['PLN'],
+    });
+    expect(await submit()).toBe('/checkout/failure?reason=ORDER_CURRENCY_MISMATCH');
   });
 
   it('carries PLACE_FAILED for anything it cannot name', async () => {

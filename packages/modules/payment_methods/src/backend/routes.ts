@@ -3,6 +3,7 @@ import type { EntityManager } from '@mikro-orm/postgresql';
 import {
   ERROR_CODES,
   type SalesChannelOption,
+  paymentMethodCatalogueQuerySchema,
   paymentMethodStatusPatchSchema,
   paymentMethodUpsertSchema,
   type PaymentMethodAdminListItem,
@@ -49,6 +50,7 @@ import type {
  */
 export interface PaymentMethodsPublicDeps {
   emFactory: () => EntityManager;
+  resolveBasketCurrencies: (request: FastifyRequest, channelId: string) => Promise<string[] | null>;
   /**
    * The bridge reads behind the catalogue's sales-channel filter. Required, not
    * optional: an absent one would be indistinguishable from "no method is
@@ -68,6 +70,7 @@ export interface PaymentMethodsPublicDeps {
 
 export interface PaymentMethodsAdminDeps {
   emFactory: () => EntityManager;
+  listCurrencyOptions: () => Promise<Array<{ code: string }>>;
   requireAdmin: RequireAdminFactory;
   /**
    * Only `GET /api/v1/admin/order-statuses` uses it, and only because that one
@@ -107,6 +110,7 @@ export async function registerPaymentMethodsPublicRoutes(
   deps: PaymentMethodsPublicDeps,
 ): Promise<void> {
   app.get('/api/v1/payment-methods', async (request) => {
+    const { purpose } = paymentMethodCatalogueQuerySchema.parse(request.query ?? {});
     const em = deps.emFactory();
     let rows = await em.find(PaymentMethod, { status: 'active' }, { orderBy: { code: 'asc' } });
 
@@ -129,6 +133,13 @@ export async function registerPaymentMethodsPublicRoutes(
     // mounted this route without the resolver — and that must stop the request
     // rather than list every method on it.
     const channel = getResolvedChannel(request);
+    // Preferences configure defaults for this channel beyond the current basket.
+    const lineCurrencies = purpose === 'preferences'
+      ? null
+      : await deps.resolveBasketCurrencies(request, channel.id);
+    const currencies = new Set(lineCurrencies?.length ? lineCurrencies : [channel.defaultCurrency]);
+    rows = rows.filter((method) => Number(method.additionalPrice) === 0 ||
+      (currencies.size === 1 && method.currency === [...currencies][0]));
     const offered = await paymentMethodIdsAvailableInChannel(
       deps.salesChannelMembership,
       channel.id,
@@ -250,6 +261,14 @@ export async function registerPaymentMethodsAdminRoutes(
       }));
       return { data };
     },
+  );
+
+  // Reading the choices for a payment surcharge is part of configuring a
+  // payment method; it must not require dictionary administration privileges.
+  app.get(
+    '/api/v1/admin/payment-methods/currencies',
+    { preHandler: requireAdmin('payment_methods:read') },
+    async () => ({ data: await deps.listCurrencyOptions() }),
   );
 
   app.put<{ Params: { code: string } }>(
@@ -495,6 +514,7 @@ function serializePublic(m: PaymentMethod, deps: { registry?: PaymentAdapterRegi
     adapter: m.adapter,
     status: m.status,
     additionalPrice: Number(m.additionalPrice),
+    currency: m.currency ?? null,
     rendererKey: rendererKeyFor(deps, m.adapter),
   };
 }
@@ -535,6 +555,7 @@ async function serializeAdmin(
     name: m.name,
     status: m.status,
     additionalPrice: Number(m.additionalPrice),
+    currency: m.currency ?? null,
     statusOnPending: m.statusOnPending,
     statusOnSuccess: m.statusOnSuccess,
     statusOnFailure: m.statusOnFailure,

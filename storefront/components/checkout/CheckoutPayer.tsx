@@ -1,11 +1,12 @@
 'use client';
 
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import type { CheckoutPayer } from '@endora-commerce/contracts';
 import type { PaymentMethodSummary } from '../../lib/api/methods';
 import { formatMoney } from '../../lib/i18n/money';
 import { format } from '../../lib/i18n/format';
 import { PaymentMethods } from './PaymentMethods';
+import { PlaceOrderButton } from './PlaceOrderButton';
 import { useTranslator } from '../../lib/i18n/translation-overrides';
 
 /**
@@ -22,6 +23,8 @@ interface CheckoutPayerState {
   readonly select: (payerOrganizationId: string | null) => void;
   /** The payer is fixed by the cart (FR-060, FR-110). */
   readonly fixed: boolean;
+  readonly paymentSelection: { payerId: string | null; available: boolean } | null;
+  readonly setPaymentSelection: (selection: { payerId: string | null; available: boolean }) => void;
 }
 
 const CheckoutPayerContext = createContext<CheckoutPayerState | null>(null);
@@ -42,9 +45,10 @@ export function CheckoutPayerScope({
   children: ReactNode;
 }): ReactNode {
   const [selectedId, setSelectedId] = useState<string | null>(initialPayerId);
+  const [paymentSelection, setPaymentSelection] = useState<CheckoutPayerState['paymentSelection']>(null);
   const selected = payers.find((p) => p.payerOrganizationId === selectedId) ?? null;
   return (
-    <CheckoutPayerContext.Provider value={{ payers, selected, select: fixed ? () => undefined : setSelectedId, fixed }}>
+    <CheckoutPayerContext.Provider value={{ payers, selected, select: fixed ? () => undefined : setSelectedId, fixed, paymentSelection, setPaymentSelection }}>
       {children}
     </CheckoutPayerContext.Provider>
   );
@@ -146,24 +150,58 @@ export function PayerAwarePaymentMethods({
   currency,
   preferredId,
   locale,
+  initialPaymentNotice,
 }: {
   methods: PaymentMethodSummary[];
   methodsByPayer: Readonly<Record<string, PaymentMethodSummary[]>>;
   currency?: string | undefined;
   preferredId?: string | null;
   locale?: string | undefined;
+  initialPaymentNotice?: ReactNode;
 }): ReactNode {
-  const payer = useCheckoutPayer();
+  const state = useContext(CheckoutPayerContext);
+  const payer = state?.selected;
+  const payerId = payer?.payerOrganizationId ?? null;
+  const setPaymentSelection = state?.setPaymentSelection;
+  const reportSelection = useCallback((available: boolean) => {
+    setPaymentSelection?.({ payerId, available });
+  }, [payerId, setPaymentSelection]);
   const list = payer ? (methodsByPayer[payer.payerOrganizationId] ?? []) : methods;
   return (
+    <>
+    {!payer || state?.fixed ? initialPaymentNotice : null}
     <PaymentMethods
       key={payer?.payerOrganizationId ?? 'own'}
       methods={list}
       currency={currency}
       preferredId={payer ? null : (preferredId ?? null)}
       locale={locale}
+      onSelectionChange={reportSelection}
     />
+    </>
   );
+}
+
+/** Apply the payment block to the current choice; server-side gates keep precedence. */
+export function PayerAwarePlaceOrderButton({
+  initialPaymentAvailable,
+  paymentBlockTitle,
+  initialPaymentNoticeId,
+  ...button
+}: ComponentProps<typeof PlaceOrderButton> & {
+  initialPaymentAvailable: boolean;
+  paymentBlockTitle: string | undefined;
+  initialPaymentNoticeId?: string | undefined;
+}): ReactNode {
+  const state = useContext(CheckoutPayerContext);
+  const payerId = state?.selected?.payerOrganizationId ?? null;
+  const selection = state?.paymentSelection;
+  const paymentAvailable = selection
+    ? selection.payerId === payerId && selection.available
+    : initialPaymentAvailable;
+  if (button.blocked !== null || paymentAvailable) return <PlaceOrderButton {...button} />;
+  return <PlaceOrderButton {...button} blocked="no-payment-method" title={paymentBlockTitle}
+    describedBy={payerId === null || state?.fixed ? initialPaymentNoticeId : undefined} />;
 }
 
 /** What the totals preview is asked with: the payer and the form's current choices. */

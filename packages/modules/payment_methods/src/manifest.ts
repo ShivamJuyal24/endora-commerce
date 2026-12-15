@@ -41,12 +41,19 @@ export const manifest = defineModuleManifest({
   // filtered by the caller's per-Organization allow-list, which this module
   // reads through `organizationRestrictionPort`. The edge existed before as a
   // root-supplied closure and was therefore invisible to the manifest.
-  dependencies: ['auth', 'organizations'],
+  dependencies: ['auth', 'organizations', 'currencies'],
   /**
    * D-44 — a real port edge deliberately kept out of `dependencies`, because
    * the owner disappearing is a state this module handles.
    */
   nonBindingDependencies: [
+    {
+      moduleId: 'carts',
+      name: 'cartReadPort',
+      kind: 'degrades-without',
+      whenAbsent: 'payment surcharge compatibility uses the resolved channel default currency',
+      reason: 'The catalogue reads actual basket currencies when carts is present; free methods remain currency-independent. A binding edge would create a lifecycle cycle.',
+    },
     {
       moduleId: 'related_payers',
       name: 'relatedPayerPolicyPort',

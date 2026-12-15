@@ -151,6 +151,8 @@ interface MethodSummary {
   code: string;
   name: Record<string, string>;
   status: string;
+  additionalPrice?: number;
+  currency?: string | null;
   /** The channels the method is restricted to; empty means every channel. */
   salesChannelIds?: string[];
 }
@@ -776,10 +778,6 @@ export function OrderCreatePage(): ReactNode {
   // channel offers, so the lists follow the channel select.
   const [paymentMethods, setPaymentMethods] = useState<MethodSummary[]>([]);
   const [deliveryMethods, setDeliveryMethods] = useState<MethodSummary[]>([]);
-  const paymentOptions = useMemo(
-    () => toMethodOptions(methodsOfferedInChannel(paymentMethods, salesChannelId)),
-    [paymentMethods, salesChannelId],
-  );
   const deliveryOptions = useMemo(
     () => toMethodOptions(methodsOfferedInChannel(deliveryMethods, salesChannelId)),
     [deliveryMethods, salesChannelId],
@@ -787,11 +785,6 @@ export function OrderCreatePage(): ReactNode {
   // Changing the channel can take the chosen method out of the list. Clear it
   // then, so the form does not go on submitting a method the select no longer
   // shows — the required-field check asks the operator to choose again.
-  useEffect(() => {
-    if (paymentMethodId && !paymentOptions.some((o) => o.value === paymentMethodId)) {
-      setPaymentMethodId('');
-    }
-  }, [paymentOptions, paymentMethodId]);
   useEffect(() => {
     if (deliveryMethodId && !deliveryOptions.some((o) => o.value === deliveryMethodId)) {
       setDeliveryMethodId('');
@@ -801,12 +794,6 @@ export function OrderCreatePage(): ReactNode {
   // Address lists, refetched whenever the customer changes.
   const [addressOptions, setAddressOptions] = useState<ComboboxOption<string>[]>([]);
   const [addressesLoading, setAddressesLoading] = useState(false);
-
-  // Live pricing preview.
-  const [preview, setPreview] = useState<PreviewResponse | null>(null);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewError, setPreviewError] = useState<string | null>(null);
-  const [previewCurrencyMismatch, setPreviewCurrencyMismatch] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -898,51 +885,85 @@ export function OrderCreatePage(): ReactNode {
     () => JSON.parse(pricingKey) as Array<{ productId: string; quantity: number }>,
     [pricingKey],
   );
+  const allQuantitiesValid = validItems.length === items.length;
+  // A method change needs new totals, but does not change the denomination of
+  // the lines. A change to any pricing input invalidates both immediately.
+  const pricingScope = useMemo(() => ({ customerAccountId, salesChannelId, items: validItems }),
+    [customerAccountId, salesChannelId, validItems]);
+  const request = useMemo(() => ({
+    ...pricingScope,
+    ...(deliveryMethodId ? { deliveryMethodId } : {}),
+    ...(paymentMethodId ? { paymentMethodId } : {}),
+  }), [pricingScope, deliveryMethodId, paymentMethodId]);
+  type Mismatch = 'payment' | 'delivery' | 'unknown';
+  type PreviewOutcome = { preview: PreviewResponse } | { mismatch: Mismatch | null };
+  const [reply, setReply] = useState<{ request: typeof request; outcome: PreviewOutcome } | null>(null);
+  const [pricedCurrency, setPricedCurrency] = useState<{ scope: typeof pricingScope; currencies: string[] } | null>(null);
+  const [clearedMethod, setClearedMethod] = useState<{ scope: typeof pricingScope; kind: 'payment' | 'delivery' } | null>(null);
+  const current = reply?.request === request ? reply.outcome : null;
+  const preview = current && 'preview' in current ? current.preview : null;
+  const currencies = allQuantitiesValid && pricedCurrency?.scope === pricingScope ? pricedCurrency.currencies : [];
+  const mixedCurrencies = currencies.length > 1;
+  const mismatch = current && 'mismatch' in current ? current.mismatch : null;
+  const awaitingReplacement = clearedMethod?.scope === pricingScope &&
+    !(clearedMethod.kind === 'payment' ? paymentMethodId : deliveryMethodId) ? clearedMethod.kind : null;
+  const previewError = current && 'mismatch' in current && mismatch === null ? t('orderCreate.preview.error')
+    : mixedCurrencies || mismatch === 'unknown' ? tGroups('admin.preview.currencyMismatch')
+    : (mismatch ?? awaitingReplacement) === 'payment' ? tGroups('admin.preview.paymentCurrencyMismatch')
+    : (mismatch ?? awaitingReplacement) === 'delivery' ? tGroups('admin.preview.deliveryCurrencyMismatch')
+    : null;
+
+  const paymentOptions = toMethodOptions(methodsOfferedInChannel(paymentMethods, salesChannelId).filter((method) =>
+    !method.additionalPrice || currencies.length === 0 || (currencies.length === 1 && method.currency === currencies[0])));
+  const paymentOffered = paymentOptions.some((option) => option.value === paymentMethodId);
+  useEffect(() => {
+    if (paymentMethodId && !paymentOffered) setPaymentMethodId('');
+  }, [paymentMethodId, paymentOffered]);
+
+  // Only a refusal for the current request can clear a selection. Clearing
+  // that field triggers one new preview without it, to recover line prices.
+  useEffect(() => {
+    if (!allQuantitiesValid) return;
+    if (mismatch === 'payment' && paymentMethodId) {
+      setClearedMethod({ scope: pricingScope, kind: 'payment' });
+      setPaymentMethodId('');
+    } else if (mismatch === 'delivery' && deliveryMethodId) {
+      setClearedMethod({ scope: pricingScope, kind: 'delivery' });
+      setDeliveryMethodId('');
+    }
+  }, [mismatch, paymentMethodId, deliveryMethodId, pricingScope, allQuantitiesValid]);
 
   // Live pricing preview — debounced; fires whenever the priced inputs change
   // (FR-023: lines, quantities, customer, channel, delivery and payment method).
   useEffect(() => {
-    if (!customerAccountId || !salesChannelId || validItems.length === 0) {
-      setPreview(null);
-      setPreviewError(null);
-      setPreviewCurrencyMismatch(false);
-      return;
-    }
+    if (!request.customerAccountId || !request.salesChannelId || request.items.length === 0) return;
     let alive = true;
-    setPreview(null);
-    setPreviewError(null);
     const handle = setTimeout(() => {
-      setPreviewLoading(true);
       void apiClient
-        .post<{ data: PreviewResponse }>('/api/v1/admin/orders/preview', {
-          customerAccountId,
-          salesChannelId,
-          ...(deliveryMethodId ? { deliveryMethodId } : {}),
-          ...(paymentMethodId ? { paymentMethodId } : {}),
-          items: validItems,
-        })
+        .post<{ data: PreviewResponse }>('/api/v1/admin/orders/preview', request)
         .then((res) => {
           if (alive) {
-            setPreview(res.data);
-            setPreviewCurrencyMismatch(false);
+            setReply({ request, outcome: { preview: res.data } });
+            setPricedCurrency({ scope: pricingScope, currencies: [...new Set(res.data.lines
+              .filter((line) => !line.unavailable).map((line) => line.currency))] });
           }
         })
         .catch((err: unknown) => {
           if (!alive) return;
-          setPreview(null);
-          const currencyMismatch = err instanceof ApiError && err.envelope.error.code === 'ORDER_CURRENCY_MISMATCH';
-          setPreviewCurrencyMismatch(currencyMismatch);
-          setPreviewError(currencyMismatch ? tGroups('admin.preview.currencyMismatch') : t('orderCreate.preview.error'));
-        })
-        .finally(() => {
-          if (alive) setPreviewLoading(false);
+          let mismatch: Mismatch | null = null;
+          if (err instanceof ApiError && err.envelope.error.code === 'ORDER_CURRENCY_MISMATCH') {
+            const details = err.envelope.error.details as { code?: unknown; methodType?: unknown; orderCurrency?: unknown } | undefined;
+            mismatch = details?.code === 'payment_surcharge_currency_mismatch' || details?.methodType === 'payment'
+              ? 'payment' : typeof details?.orderCurrency === 'string' ? 'delivery' : 'unknown';
+          }
+          setReply({ request, outcome: { mismatch } });
         });
     }, PREVIEW_DEBOUNCE_MS);
     return (): void => {
       alive = false;
       clearTimeout(handle);
     };
-  }, [customerAccountId, salesChannelId, deliveryMethodId, paymentMethodId, validItems, t, tGroups]);
+  }, [request, pricingScope]);
 
   /**
    * Append products as lines, in the order given — a product already a line
@@ -981,10 +1002,7 @@ export function OrderCreatePage(): ReactNode {
   for (const m of preview?.messages ?? []) messageByProduct.set(m.productId, m);
   const translateReason = (reason: ReturnType<typeof unavailableReason>): string =>
     t(reason.key, reason.params);
-  // Only a message about a line still on the form blocks submit: a removed
-  // line's message lingers until the next preview answers.
   const hasUnavailable = items.some((row) => messageByProduct.has(row.productId));
-  const allQuantitiesValid = validItems.length === items.length;
 
   // Every group needs a name before the order can be created (FR-002).
   const groupsNamed = groups.every((group) => group.name.trim() !== '');
@@ -1000,7 +1018,8 @@ export function OrderCreatePage(): ReactNode {
     items.length > 0 &&
     allQuantitiesValid &&
     !hasUnavailable &&
-    !previewCurrencyMismatch;
+    !mixedCurrencies &&
+    preview !== null;
 
   const addressPayload = (
     c: AddressChoice,
@@ -1479,7 +1498,7 @@ export function OrderCreatePage(): ReactNode {
         </Card>
       ) : null}
 
-      {canPrice && preview ? (
+      {canPrice && preview && !mixedCurrencies ? (
         <Card className="mb-4">
           <CardHeader>
             <CardTitle>{t('orderCreate.summary.title')}</CardTitle>
@@ -1559,7 +1578,7 @@ export function OrderCreatePage(): ReactNode {
         primary={
           <Button
             className="min-h-11 sm:min-h-9"
-            disabled={!canSubmit || busy || previewLoading}
+            disabled={!canSubmit || busy}
             aria-busy={busy || undefined}
             onClick={(): void => void submit()}
           >

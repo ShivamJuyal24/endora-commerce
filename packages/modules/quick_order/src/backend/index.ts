@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type { AuditPort } from '@endora-commerce/platform/kernel';
 import type {
   AddressReadPort,
+  BuyerLinePricePort,
   CartWritePort,
   CatalogProductAvailabilityPort,
   CatalogProductReadPort,
@@ -276,6 +277,10 @@ export function registerModule(ctx: ModuleContext): void {
             // `specs/170-organization-roles/` (FR-050, #653) — one-click needs
             // `quick_order.one_click` and `carts.order_without_approval`.
             lazyPort<OrganizationPermissionPort>(ctx, 'organizationPermissionPort'),
+            {
+              prices: lazyPort<BuyerLinePricePort>(ctx, 'buyerLinePricePort'),
+              availability: lazyPort<CatalogProductAvailabilityPort>(ctx, 'catalogProductAvailabilityPort'),
+            },
           ),
       )
       .singleton(),

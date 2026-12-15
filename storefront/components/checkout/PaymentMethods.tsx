@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { PaymentMethodSummary } from '../../lib/api/methods';
 import { resolvePaymentMethodRenderer } from '../../lib/payment-renderers/registry';
 import {
@@ -30,12 +30,14 @@ export function PaymentMethods({
   currency,
   preferredId,
   locale,
+  onSelectionChange,
 }: {
   methods: PaymentMethodSummary[];
   currency?: string | undefined;
   /** Feature 039 — pre-select this method (the resolved default) when present. */
   preferredId?: string | null;
   locale?: string | undefined;
+  onSelectionChange?: ((selected: boolean) => void) | undefined;
 }): ReactNode {
   // Hide Apple Pay until client confirms support (avoids showing it on Chrome/Android).
   const [visibleMethods, setVisibleMethods] = useState(() =>
@@ -46,6 +48,18 @@ export function PaymentMethods({
     setVisibleMethods(filterPaymentMethodsForApplePaySupport(methods, isApplePayAvailable()));
   }, [methods]);
 
+  const fieldset = useRef<HTMLFieldSetElement>(null);
+  const reportSelection = useCallback(() => {
+    const form = fieldset.current?.form;
+    if (!onSelectionChange || !form) return;
+    const selected = new FormData(form).get('paymentMethodId');
+    onSelectionChange(visibleMethods.some((method) => method.id === selected));
+  }, [onSelectionChange, visibleMethods]);
+
+  // The renderer owns the input, including its initial checked state. Read
+  // what it will actually submit after a payer switch or wallet filtering.
+  useEffect(reportSelection, [reportSelection]);
+
   const t = useTranslator(locale ?? 'en-US');
 
   const preferredIdx = preferredId
@@ -54,7 +68,7 @@ export function PaymentMethods({
   const selectedIdx = preferredIdx >= 0 ? preferredIdx : 0;
 
   return (
-    <fieldset className="b2b-auth__form border-0 p-0">
+    <fieldset className="b2b-auth__form border-0 p-0" ref={fieldset} onChange={reportSelection}>
       <legend className="font-semibold">{t('commerce.checkout.paymentMethod')}</legend>
       {visibleMethods.length === 0 ? (
         <p className="muted">{t('checkout.payment.none')}</p>

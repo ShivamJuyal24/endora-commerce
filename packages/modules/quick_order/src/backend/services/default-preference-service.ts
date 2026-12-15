@@ -233,6 +233,17 @@ export class DefaultPreferenceService {
     return (await eligible(field.id)) ? field : { id: null, source: null };
   }
 
+  /** Check the already-resolved default for this purchase without changing the saved row. */
+  async paymentMatchesPurchaseCurrency(
+    id: string,
+    resolveCurrency: () => Promise<string | null>,
+  ): Promise<boolean> {
+    const method = await this.ports.paymentMethods.findById(id);
+    if (!method || method.status !== 'active') return false;
+    if (Number(method.additionalPrice) === 0) return true;
+    return !!method.currency && method.currency === await resolveCurrency();
+  }
+
   private async isPaymentEligible(
     id: string,
     allowed: string[] | null,

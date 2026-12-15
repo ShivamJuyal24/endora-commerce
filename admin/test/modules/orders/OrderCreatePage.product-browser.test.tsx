@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AdminMe } from '@endora-commerce/admin-kit/lib';
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -162,7 +162,7 @@ interface PreviewBody {
   items: Array<{ productId: string; quantity: number }>;
 }
 
-function servePreview(body: PreviewBody): unknown {
+function servePreview(body: PreviewBody, currency = 'PLN') {
   const lines = body.items.map((it) => {
     const code = unavailableCodes[it.productId];
     return code !== undefined
@@ -171,7 +171,7 @@ function servePreview(body: PreviewBody): unknown {
           productId: it.productId,
           quantity: it.quantity,
           unitPrice: UNIT.toFixed(2),
-          currency: 'PLN',
+          currency,
           lineTotal: UNIT * it.quantity,
         };
   });
@@ -188,7 +188,7 @@ function servePreview(body: PreviewBody): unknown {
         paymentSurcharge,
         discountTotal: 0,
         total: subtotal + deliveryTotal + paymentSurcharge,
-        currency: 'PLN',
+        currency,
       },
       messages: body.items
         .filter((it) => unavailableCodes[it.productId] !== undefined)
@@ -341,9 +341,241 @@ async function pickOption(user: User, comboLabel: string | HTMLElement, optionLa
   await user.click(await screen.findByRole('option', { name: new RegExp(optionLabel) }));
 }
 
+const paymentMismatch = () => new ApiError(409, { error: {
+  code: 'ORDER_CURRENCY_MISMATCH', message: 'Currency mismatch',
+  details: { code: 'payment_surcharge_currency_mismatch', methodType: 'payment', orderCurrency: 'PLN', lineCurrencies: ['PLN'], paymentCurrency: 'EUR' },
+} });
+
+function recoveryMethods(): void {
+  const get = getSpy.getMockImplementation()!;
+  getSpy.mockImplementation((path: string) => {
+    if (path === '/api/v1/admin/payment-methods') return Promise.resolve({ data: [
+      { id: 'pay-1', code: 'PM', name: { 'en-US': 'Payment 1' }, status: 'active', additionalPrice: 10, currency: 'PLN' },
+      { id: 'pay-eur', code: 'EUR', name: { 'en-US': 'Euro payment' }, status: 'active', additionalPrice: 10, currency: 'EUR' },
+      { id: 'free', code: 'FREE', name: { 'en-US': 'Free transfer' }, status: 'active', additionalPrice: 0, currency: null },
+    ] });
+    if (path === '/api/v1/admin/delivery-methods') return Promise.resolve({ data: [
+      { id: 'del-1', code: 'DM', name: { 'en-US': 'Delivery 1' }, status: 'active' },
+      { id: 'del-2', code: 'DM2', name: { 'en-US': 'Delivery 2' }, status: 'active' },
+    ] });
+    return get(path);
+  });
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+describe('OrderCreatePage — currency recovery and current pricing (#2467)', () => {
+  it('clears only incompatible delivery, keeping the valid payment and repricing once', async () => {
+    recoveryMethods();
+    const user = userEvent.setup();
+    await renderPage();
+    await addThroughPicker(user, ['Widget 01']);
+    await waitFor(() => expect(summaryTotal()).not.toBeNull());
+    await pickOption(user, byId('paymentMethodId'), 'Payment 1');
+    await waitFor(() => expect(summaryTotal()).not.toBeNull());
+    postSpy.mockImplementation(async (_path: string, body: PreviewBody) => {
+      if (body.deliveryMethodId === 'del-1') throw new ApiError(409, { error: {
+        code: 'ORDER_CURRENCY_MISMATCH', message: 'Mismatch', details: { orderCurrency: 'EUR', lineCurrencies: ['PLN'] },
+      } });
+      return servePreview(body);
+    });
+    const before = previewBodies().length;
+    await pickOption(user, byId('deliveryMethodId'), 'Delivery 1');
+    await waitFor(() => expect(byId('deliveryMethodId')).toHaveValue(''));
+    expect(byId('paymentMethodId')).toHaveValue('Payment 1');
+    await waitFor(() => expect(summaryTotal()).not.toBeNull());
+    expect(screen.getByText(ORDERS['admin.preview.deliveryCurrencyMismatch']!)).toBeInTheDocument();
+    expect(previewBodies().slice(before).map(({ deliveryMethodId, paymentMethodId }) => [deliveryMethodId, paymentMethodId]))
+      .toEqual([['del-1', 'pay-1'], [undefined, 'pay-1']]);
+    expect(submitButton()).toBeDisabled();
+    await pickOption(user, byId('deliveryMethodId'), 'Delivery 2');
+    await waitFor(() => expect(submitButton()).toBeEnabled());
+  });
+
+  it('recovers a first-preview payment refusal, including after a temporarily empty quantity, and creates with the replacement', async () => {
+    recoveryMethods();
+    postSpy.mockImplementation(async (path: string, body: PreviewBody) => {
+      if (!path.endsWith('/preview')) return { data: { id: 'new-order-1' } };
+      if (body.paymentMethodId === 'pay-eur') throw paymentMismatch();
+      return servePreview(body);
+    });
+    const user = userEvent.setup();
+    await renderPage();
+    await pickOption(user, byId('paymentMethodId'), 'Euro payment');
+    await pickOption(user, byId('deliveryMethodId'), 'Delivery 1');
+    await addThroughPicker(user, ['Widget 01']);
+    expect(submitButton()).toBeDisabled();
+    await waitFor(() => expect(byId('paymentMethodId')).toHaveValue(''));
+    expect(byId('deliveryMethodId')).toHaveValue('Delivery 1');
+    expect(previewBodies()[0]?.paymentMethodId).toBe('pay-eur');
+    await waitFor(() => expect(summaryTotal()).not.toBeNull());
+    expect(screen.getByText(ORDERS['admin.preview.paymentCurrencyMismatch']!)).toBeInTheDocument();
+    const qty = screen.getByRole('textbox', { name: 'Quantity Widget 01' });
+    fireEvent.change(qty, { target: { value: '' } });
+    expect(submitButton()).toBeDisabled();
+    await pickOption(user, byId('paymentMethodId'), 'Free transfer');
+    fireEvent.change(qty, { target: { value: '2' } });
+    expect(submitButton()).toBeDisabled();
+    await waitFor(() => expect(submitButton()).toBeEnabled());
+    await user.click(submitButton());
+    expect(postSpy).toHaveBeenCalledWith('/api/v1/admin/orders', expect.objectContaining({
+      paymentMethodId: 'free', deliveryMethodId: 'del-1', items: [{ productId: 'a01', quantity: 2 }],
+    }));
+  });
+
+  it('gates creation through debounce and failures and ignores late responses for obsolete inputs', async () => {
+    recoveryMethods();
+    const user = userEvent.setup();
+    await renderPage();
+    await pickOption(user, byId('paymentMethodId'), 'Payment 1');
+    await pickOption(user, byId('deliveryMethodId'), 'Delivery 1');
+    await addThroughPicker(user, ['Widget 01']);
+    await waitFor(() => expect(submitButton()).toBeEnabled());
+    const old = deferred<ReturnType<typeof servePreview>>();
+    const current = deferred<ReturnType<typeof servePreview>>();
+    postSpy.mockImplementation((_path: string, body: PreviewBody) => body.items[0]?.quantity === 2 ? old.promise : current.promise);
+    const qty = screen.getByRole('textbox', { name: 'Quantity Widget 01' });
+    fireEvent.change(qty, { target: { value: '2' } });
+    expect(submitButton()).toBeDisabled();
+    expect(summaryTotal()).toBeNull();
+    await waitFor(() => expect(previewBodies().at(-1)?.items[0]?.quantity).toBe(2));
+    fireEvent.change(qty, { target: { value: '3' } });
+    await waitFor(() => expect(previewBodies().at(-1)?.items[0]?.quantity).toBe(3));
+    expect(submitButton()).toBeDisabled();
+    await act(async () => current.reject(new Error('preview failed')));
+    expect(submitButton()).toBeDisabled();
+    expect(screen.getByText(CORE['orderCreate.preview.error']!)).toBeInTheDocument();
+    await act(async () => old.resolve(servePreview(previewBodies().find((b) => b.items[0]?.quantity === 2)!, 'EUR')));
+    expect(summaryTotal()).toBeNull();
+    expect(byId('paymentMethodId')).toHaveValue('Payment 1');
+    postSpy.mockImplementation(async (_path: string, body: PreviewBody) => servePreview(body));
+    fireEvent.change(qty, { target: { value: '4' } });
+    await waitFor(() => expect(submitButton()).toBeEnabled());
+    expect(summaryTotal()).toBe(money(57));
+  });
+
+  it.each(['customer', 'channel', 'product', 'quantity'] as const)('invalidates priced currency immediately when the %s changes', async (input) => {
+    recoveryMethods();
+    const get = getSpy.getMockImplementation()!;
+    const other = { ...CUSTOMER, id: 'cust-2', firstName: 'Ewa', email: 'ewa@acme.test' };
+    getSpy.mockImplementation((path: string) => {
+      if (path === '/api/v1/admin/customers/cust-2') return Promise.resolve({ data: other });
+      if (path.startsWith('/api/v1/admin/customers') && !path.includes('/addresses') && !path.endsWith('cust-1')) {
+        return Promise.resolve({ data: [CUSTOMER, other] });
+      }
+      if (path.endsWith('/sales-channels')) return Promise.resolve(orgSalesChannels([
+        { id: 'chan-1', code: 'CH', name: { 'en-US': 'Channel 1' }, active: true },
+        { id: 'chan-2', code: 'CH2', name: { 'en-US': 'Channel 2' }, active: true },
+      ]));
+      return get(path);
+    });
+    const user = userEvent.setup();
+    await renderPage();
+    await addThroughPicker(user, ['Widget 01']);
+    await waitFor(() => expect(summaryTotal()).not.toBeNull());
+    await user.click(byId('paymentMethodId'));
+    expect(screen.queryByRole('option', { name: /Euro payment/ })).toBeNull();
+    await user.keyboard('{Escape}');
+    const pending = deferred<ReturnType<typeof servePreview>>();
+    postSpy.mockReturnValue(pending.promise);
+    if (input === 'customer') {
+      await user.click(byId('customerAccountId'));
+      await user.type(byId('customerAccountId'), 'Ewa');
+      await user.click(await screen.findByRole('option', { name: /Ewa/ }));
+    } else if (input === 'channel') await pickOption(user, byId('salesChannelId'), 'Channel 2');
+    else if (input === 'product') await addThroughPicker(user, ['Widget 02']);
+    else fireEvent.change(screen.getByRole('textbox', { name: 'Quantity Widget 01' }), { target: { value: '2' } });
+    expect(summaryTotal()).toBeNull();
+    await user.click(byId('paymentMethodId'));
+    expect(await screen.findByRole('option', { name: /Euro payment/ })).toBeInTheDocument();
+  });
+
+  it('keeps paid methods visible when pricing is unknown but excludes them for mixed priced currencies', async () => {
+    recoveryMethods();
+    const user = userEvent.setup();
+    await renderPage();
+    await user.click(byId('paymentMethodId'));
+    expect(screen.getByRole('option', { name: /Euro payment/ })).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    postSpy.mockImplementation(async (_path: string, body: PreviewBody) => {
+      const result = servePreview(body);
+      result.data.lines[1]!.currency = 'EUR';
+      return result;
+    });
+    await addThroughPicker(user, ['Widget 01', 'Widget 02']);
+    expect(await screen.findByText(ORDERS['admin.preview.currencyMismatch']!)).toBeInTheDocument();
+    await user.click(byId('paymentMethodId'));
+    expect(screen.getByRole('option', { name: /Free transfer/ })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: /Euro payment/ })).toBeNull();
+    expect(screen.queryByRole('option', { name: /Payment 1/ })).toBeNull();
+  });
+});
+
 // ---------------------------------------------------------------- cases
 
 describe('OrderCreatePage — Browse products and the quick search (US1)', () => {
+  it('filters surcharged methods by priced lines rather than the summary currency (#2467)', async () => {
+    const originalGet = getSpy.getMockImplementation()!;
+    getSpy.mockImplementation((path: string) => path === '/api/v1/admin/payment-methods'
+      ? Promise.resolve({ data: [
+        { id: 'eur-paid', code: 'EUR', name: { 'en-US': 'EUR surcharge' }, status: 'active', additionalPrice: 10, currency: 'EUR' },
+        { id: 'pln-paid', code: 'PLN', name: { 'en-US': 'PLN surcharge' }, status: 'active', additionalPrice: 10, currency: 'PLN' },
+        { id: 'free', code: 'FREE', name: { 'en-US': 'Free transfer' }, status: 'active', additionalPrice: 0, currency: null },
+      ] }) : originalGet(path));
+    postSpy.mockImplementation((_path: string, body: PreviewBody) => {
+      const result = servePreview(body) as { data: { lines: Array<{ currency: string }> } };
+      // Deliberately leave the summary PLN: it is not the priced-line authority.
+      result.data.lines.forEach((line) => { line.currency = 'EUR'; });
+      return Promise.resolve(result);
+    });
+    const user = userEvent.setup();
+    await renderPage();
+    await addThroughPicker(user, ['Widget 01']);
+    await waitFor(() => expect(previewBodies().at(-1)?.items).toHaveLength(1));
+    await waitFor(() => expect(summaryTotal()).not.toBeNull());
+    await user.click(byId('paymentMethodId'));
+    expect(await screen.findByRole('option', { name: /EUR surcharge/ })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: /Free transfer/ })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: /PLN surcharge/ })).toBeNull();
+  });
+
+  it('clears a stale payment selection and recovers pricing after a currency refusal (#2467)', async () => {
+    const originalGet = getSpy.getMockImplementation()!;
+    getSpy.mockImplementation((path: string) => path === '/api/v1/admin/payment-methods'
+      ? Promise.resolve({ data: [
+        { id: 'pay-1', code: 'PM', name: { 'en-US': 'Payment 1' }, status: 'active', additionalPrice: 10, currency: 'PLN' },
+        { id: 'free', code: 'FREE', name: { 'en-US': 'Free transfer' }, status: 'active', additionalPrice: 0, currency: null },
+      ] }) : originalGet(path));
+    const user = userEvent.setup();
+    await renderPage();
+    await addThroughPicker(user, ['Widget 01']);
+    await waitFor(() => expect(summaryTotal()).not.toBeNull());
+    await pickOption(user, byId('paymentMethodId'), 'Payment 1');
+    await waitFor(() => expect(previewBodies().at(-1)?.paymentMethodId).toBe('pay-1'));
+    postSpy.mockImplementation((_path: string, body: PreviewBody) => {
+      if (body.paymentMethodId === 'pay-1') return Promise.reject(new ApiError(409, {
+        error: { code: 'ORDER_CURRENCY_MISMATCH', message: 'Currency mismatch', details: { methodType: 'payment' } },
+      }));
+      const result = servePreview(body) as { data: { lines: Array<{ currency: string }> } };
+      result.data.lines.forEach((line) => { line.currency = 'EUR'; });
+      return Promise.resolve(result);
+    });
+    await user.clear(screen.getByRole('textbox', { name: 'Quantity Widget 01' }));
+    await user.type(screen.getByRole('textbox', { name: 'Quantity Widget 01' }), '2');
+    await waitFor(() => {
+      expect(previewBodies().at(-1)?.items[0]?.quantity).toBe(2);
+      expect(previewBodies().at(-1)?.paymentMethodId).toBeUndefined();
+      expect(summaryTotal()).not.toBeNull();
+    });
+    await pickOption(user, byId('paymentMethodId'), 'Free transfer');
+    await waitFor(() => expect(previewBodies().at(-1)?.paymentMethodId).toBe('free'));
+  });
+
   it('starts with no lines and an empty state, and has no per-row product search', async () => {
     await renderPage();
     expect(screen.getByText(CORE['orderCreate.items.empty']!)).toBeInTheDocument();
