@@ -1,13 +1,16 @@
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import type { EntityManager } from '@mikro-orm/postgresql';
-import { describe, expect, it } from 'vitest';
-import type { CorrectiveInvoiceInput } from '@endora-commerce/contracts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { AdminI18nTranslatePort, CorrectiveInvoiceInput, CorrectiveInvoicePort, TranslateOptions } from '@endora-commerce/contracts';
+import type { ModuleContext } from '@endora-commerce/platform/kernel';
+import { effectiveState } from '@endora-commerce/platform/kernel';
 import type { Command, CommandBus } from '@endora-commerce/platform/commands';
 import { Invoice } from '../entities/invoice.entity.js';
 import { InvoiceLine } from '../entities/invoice-line.entity.js';
 import { fillPlaceholders, type InvoicesTranslate } from '../invoices-prose.js';
 import { CorrectiveInvoiceProvider } from './corrective-invoice.js';
+import { registerModule } from '../index.js';
 
 /**
  * Issue #885 — what the provider writes for a complaint settled with money: a
@@ -24,6 +27,8 @@ const translate: InvoicesTranslate = async (key, language, params) =>
   fillPlaceholders(bundle(language === 'pl' ? 'pl' : 'en')[key] ?? `invoices.${key}`, params);
 
 const ORDER_ID = 'order-1';
+
+afterEach(() => vi.restoreAllMocks());
 
 function fakeStore() {
   const invoices: Array<Record<string, unknown>> = [
@@ -123,7 +128,7 @@ function transactionalRunner(
   };
 }
 
-function provider(store: ReturnType<typeof fakeStore>, language: 'pl' | 'en' = 'pl') {
+function provider(store: ReturnType<typeof fakeStore>, language: 'pl' | 'en' = 'pl', resolve: InvoicesTranslate = translate) {
   const audit: Array<Record<string, unknown>> = [];
   const p = new CorrectiveInvoiceProvider(
     () => store.em,
@@ -131,7 +136,7 @@ function provider(store: ReturnType<typeof fakeStore>, language: 'pl' | 'en' = '
     transactionalRunner(() => store.em, audit),
     undefined,
     undefined,
-    { translate, language },
+    { translate: resolve, language },
   );
   return { p, audit };
 }
@@ -157,6 +162,84 @@ async function refusal(run: () => Promise<unknown>) {
 }
 
 describe('CorrectiveInvoiceProvider — a complaint refund is a price reduction (issue #885)', () => {
+  it.each([
+    ['ch-original', true],
+    ['ch-original', false],
+    [null, true],
+    [null, false],
+  ] as const)('forwards original channel %s through the registered adapter (referenced=%s)', async (channel, referenced) => {
+    const store = fakeStore();
+    store.invoices[0]!.salesChannelId = channel;
+    const originalLines = store.lines.map((line) => ({ ...line }));
+    const calls: Array<Parameters<AdminI18nTranslatePort['translate']>> = [];
+    const i18n: Pick<AdminI18nTranslatePort, 'translate'> = {
+      translate: async (...args) => {
+        calls.push(args);
+        return fillPlaceholders(`${args[4]?.channel === channel ? 'Record' : 'Ambient'}: {product}`, args[3]);
+      },
+    };
+    type Factory = (cradle: unknown) => unknown;
+    const registrations = new Map<string, Factory>();
+    const ctx = {
+      asFunction: (factory: Factory) => ({ singleton: () => factory }),
+      di: {
+        register: (entries: Record<string, Factory>) => {
+          for (const [name, factory] of Object.entries(entries)) registrations.set(name, factory);
+        },
+        providePort: (name: string, factory: Factory) => registrations.set(name, factory),
+      },
+      cradle: () => ({
+        adminI18nService: i18n,
+        invoiceNumberGenerator: { next: async () => 'KOR-TEST' },
+      }),
+      subscribe: () => undefined,
+      routes: () => undefined,
+      onBoot: () => undefined,
+      merge: { participate: () => undefined },
+    } as unknown as ModuleContext;
+    registerModule(ctx);
+    // The optional ledger is absent in this isolated registration fixture.
+    vi.spyOn(effectiveState, 'isPresent').mockReturnValue(false);
+    const factory = registrations.get('correctiveInvoicePort');
+    expect(factory).toBeDefined();
+    const port = factory!({
+      emFactory: () => store.em,
+      commandBus: transactionalRunner(() => store.em),
+    }) as CorrectiveInvoicePort;
+    const input = complaint(6.15);
+    if (!referenced) delete input.caseReference;
+    const result = await port.createCorrection(input);
+    expect(result.issued).toBe(true);
+    expect(calls).toEqual([[
+      'invoices',
+      referenced ? 'lines.priceReduction' : 'lines.priceReductionUnreferenced',
+      'pl',
+      referenced ? { rma: 'RMA-2026-0001', product: 'Bolt' } : { product: 'Bolt' },
+      { channel },
+    ]]);
+    expect(store.lines.filter((line) => line.invoiceId === 'inv-1')).toEqual(originalLines);
+    expect(store.lines.filter((line) => line.invoiceId !== 'inv-1').map((line) => line.name)).toEqual(['Record: Bolt']);
+  });
+
+  it('names only the new price-reduction line for the original invoice channel (#2444)', async () => {
+    const store = fakeStore();
+    store.invoices[0]!.salesChannelId = 'ch-original';
+    const originalLines = store.lines.map((line) => ({ ...line }));
+    const { p } = provider(store, 'en', async (key, language, params, options?: TranslateOptions) => {
+      if (key === 'lines.priceReduction') {
+        return fillPlaceholders(
+          options?.channel === 'ch-original' ? 'Channel reduction: {product}' : 'Instance reduction: {product}',
+          params,
+        );
+      }
+      return translate(key, language, params);
+    });
+    const result = await p.createCorrection(complaint(6.15));
+    expect(result.issued).toBe(true);
+    expect(store.lines.filter((line) => line.invoiceId === 'inv-1')).toEqual(originalLines);
+    expect(store.lines.filter((line) => line.invoiceId !== 'inv-1').map((line) => line.name)).toEqual(['Channel reduction: Bolt']);
+  });
+
   it('AC-885-1 — stores the line with quantity 0, named in the document’s language, and credits no discount', async () => {
     const store = fakeStore();
     const { p, audit } = provider(store);

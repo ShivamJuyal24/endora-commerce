@@ -185,6 +185,7 @@ export class InvoiceService {
       this.lineProse.translate,
       INVOICE_LINE_NAME_KEYS,
       this.lineProse.language ?? supportedLanguageOf(INVOICE_RENDER_LANGUAGE),
+      { channel: order.salesChannelId ?? null },
     );
     // Only what the buyer kept (issue #435, product-owner ruling of
     // 2026-11-07): a return settled with a refund or a credit before the
@@ -215,6 +216,7 @@ export class InvoiceService {
         'lines.retainedOnReturn',
         this.lineProse.language ?? supportedLanguageOf(INVOICE_RENDER_LANGUAGE),
         { product: retained.item.productSnapshot?.name ?? names['lines.item'] },
+        { channel: order.salesChannelId ?? null },
       );
       raw.push({
         name: name.slice(0, 512),

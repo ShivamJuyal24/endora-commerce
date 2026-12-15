@@ -6,6 +6,7 @@ import type {
   OrderReadPort,
   OrderRecord,
   SupportedLanguage,
+  TranslateOptions,
 } from '@endora-commerce/contracts';
 import type { Command, CommandBus } from '@endora-commerce/platform/commands';
 import { withSystemScope } from '@endora-commerce/platform/tenancy';
@@ -116,7 +117,10 @@ const readPort = {
   listItems: async () => [item],
 } as unknown as OrderReadPort;
 
-async function issuedLines(prose: ConstructorParameters<typeof InvoiceService>[10]) {
+async function issuedLines(
+  prose: ConstructorParameters<typeof InvoiceService>[10],
+  returnRefunds?: ConstructorParameters<typeof InvoiceService>[9],
+) {
   const { emFactory, lines } = recordingEm();
   const service = new InvoiceService(
     emFactory,
@@ -138,7 +142,7 @@ async function issuedLines(prose: ConstructorParameters<typeof InvoiceService>[1
     undefined,
     undefined,
     undefined,
-    undefined,
+    returnRefunds,
     prose,
   );
   await withSystemScope('invoices line-name unit test', () => service.issue('ord-1', 'invoice'));
@@ -146,6 +150,32 @@ async function issuedLines(prose: ConstructorParameters<typeof InvoiceService>[1
 }
 
 describe('invoices — the names of the lines beside the products', () => {
+  it('names a newly issued retained-on-return line for the order channel (#2444)', async () => {
+    const lines = await issuedLines({
+      language: 'en',
+      translate: async (key, language, params, options?: TranslateOptions) =>
+        key === 'lines.retainedOnReturn'
+          ? `${options?.channel === order.salesChannelId ? 'Channel retained' : 'Instance retained'}: ${params?.['product']}`
+          : bundleTranslate(key, language),
+    }, {
+      refundsFor: async () => [],
+      returnedQuantitiesFor: async () => [{ orderItemId: item.id, quantity: 1, discount: '0.00', retained: '6.15' }],
+      refundedChargesFor: async () => ({ delivery: '0.00', surcharge: '0.00' }),
+    });
+    expect(lines).toContainEqual(['Channel retained: Widget', 'svc']);
+  });
+
+  it('snapshots newly issued document line wording for the order channel (#2444)', async () => {
+    const lines = await issuedLines({
+      language: 'en',
+      translate: async (key, language, _params, options?: TranslateOptions) =>
+        key === 'lines.delivery'
+          ? options?.channel === order.salesChannelId ? 'Channel delivery' : 'Instance delivery'
+          : bundleTranslate(key, language),
+    });
+    expect(lines).toContainEqual(['Channel delivery', 'svc']);
+  });
+
   it('names them in Polish, as every issued invoice did, on a Polish invoice', async () => {
     expect(await issuedLines({ translate: bundleTranslate, language: 'pl' })).toEqual([
       ['Widget', 'szt.'],

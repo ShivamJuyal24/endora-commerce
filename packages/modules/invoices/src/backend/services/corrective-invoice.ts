@@ -784,7 +784,7 @@ export class CorrectiveInvoiceProvider implements CorrectiveInvoicePort {
     }
     // One at a time, as `invoicesProseTable` reads the bundle.
     const names: string[] = [];
-    for (const l of input.lines) names.push(await this.#lineName(l, input.caseReference));
+    for (const l of input.lines) names.push(await this.#lineName(l, input.caseReference, salesChannelId));
     const snapshots = input.lines.map((l, index) => ({
       ordinal: index + 1,
       orderItemId: l.orderItemId,
@@ -809,17 +809,21 @@ export class CorrectiveInvoiceProvider implements CorrectiveInvoicePort {
    * named as one, in the document's language, with the case it settles
    * (issue #885): "Obniżka ceny (reklamacja RMA-…): Widget".
    */
-  async #lineName(line: CorrectiveInvoiceInput['lines'][number], caseReference: string | undefined): Promise<string> {
+  async #lineName(
+    line: CorrectiveInvoiceInput['lines'][number],
+    caseReference: string | undefined,
+    salesChannelId: string | null,
+  ): Promise<string> {
     if (line.basis !== 'price_reduction') return line.productName;
     const language = this.lineProse.language ?? supportedLanguageOf(INVOICE_RENDER_LANGUAGE);
     const name = caseReference
       ? await invoicesProse(this.lineProse.translate, 'lines.priceReduction', language, {
           rma: caseReference,
           product: line.productName,
-        })
+        }, { channel: salesChannelId })
       : await invoicesProse(this.lineProse.translate, 'lines.priceReductionUnreferenced', language, {
           product: line.productName,
-        });
+        }, { channel: salesChannelId });
     // The column's width.
     return name.slice(0, 512);
   }

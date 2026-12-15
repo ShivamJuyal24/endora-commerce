@@ -73,7 +73,9 @@ export function createInvoiceDocumentType(deps: {
     }
     let labels = byLanguage.get(labelLanguage);
     if (!labels) {
-      labels = invoicesProseTable(deps.translate, INVOICE_PDF_LABEL_KEYS, labelLanguage);
+      labels = invoicesProseTable(deps.translate, INVOICE_PDF_LABEL_KEYS, labelLanguage, {
+        channel: data.invoice.salesChannelId ?? null,
+      });
       byLanguage.set(labelLanguage, labels);
     }
     return labels;
